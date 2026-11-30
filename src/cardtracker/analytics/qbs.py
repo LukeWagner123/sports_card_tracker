@@ -65,7 +65,7 @@ def _pct(log_change: float | None) -> float | None:
     return round(math.expm1(log_change) * 100, 1) if log_change is not None else None
 
 
-def build(conn: sqlite3.Connection, seasons: range = range(2021, 2026)) -> dict:
+def build(conn: sqlite3.Connection, seasons: range = range(2021, 2026), nflverse: dict | None = None) -> dict:
     games = conn.execute(
         "SELECT game_id, season, week, game_type, home, away, home_score, away_score, home_qb, away_qb, spread_line "
         "FROM games WHERE league = 'NFL' AND home_qb IS NOT NULL").fetchall()
@@ -213,7 +213,16 @@ def build(conn: sqlite3.Connection, seasons: range = range(2021, 2026)) -> dict:
         r["prev_win_pct"] = p["win_pct"] if p else None
         r["prev_playoff_wins"] = p["playoff_wins"] if p else None
 
+    if nflverse:
+        enrich(rows, nflverse)
+    hist: dict = defaultdict(lambda: defaultdict(list))
+    for r in conn.execute("SELECT s.card_id, s.grade, s.snapshot_date, s.price_usd FROM price_snapshots s JOIN cards c ON c.id = s.card_id "
+                          "JOIN players p ON p.id = c.player_id WHERE p.sport = 'football' AND c.parallel = 'Base' AND s.grader = 'PSA' "
+                          "AND s.grade IN (9, 10) AND s.price_usd > 0 ORDER BY s.snapshot_date"):
+        hist[str(r["card_id"])][f"PSA {int(r['grade'])}"].append((r["snapshot_date"], r["price_usd"]))
+
     return {"as_of": date.today().isoformat(), "seasons": [seasons.start, seasons.stop - 1], "coverage": coverage,
+            "deep": {f"psa{g}": deep(rows, hist, g) for g in (10, 9)},
             "market": {f"{s}": {f"psa{g}": _pct(market[(s, g)][0]) for g in (10, 9)} for s in seasons},
             "findings": {f"psa{g}": findings(rows, g) for g in (10, 9)},
             "silver": {f"psa{g}": silver_compare(rows, g) for g in (10, 9)},
@@ -303,3 +312,159 @@ def silver_compare(rows: list[dict], g: int) -> dict:
             groups.append({"label": label, "n": len(v), "median": _pct(st.median(v)), "beat": round(sum(x > 0 for x in v) / len(v), 2)})
     out["groups"] = groups
     return out
+
+
+# ----------------------------------------------------------------------------- deeper findings
+# QB play quality and pedigree from nflverse, uncertainty, the path through the season, persistence,
+# grade spread and examples. Pure functions over the QB-season rows (log changes) and card price
+# histories, so they run the same on the database and on exported files.
+
+NFLVERSE_STATS = "https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_reg_{season}.csv"
+NFLVERSE_PLAYERS = "https://github.com/nflverse/nflverse-data/releases/download/players/players.csv"
+MONTHS = [("Aug", 8, 0), ("Sep", 9, 0), ("Oct", 10, 0), ("Nov", 11, 0), ("Dec", 12, 0), ("Jan", 1, 1), ("Feb", 2, 1), ("Mar", 3, 1)]
+OUTCOMES = [("Missed playoffs", lambda r: not r["made_playoffs"]),
+            ("Lost first playoff game", lambda r: r["made_playoffs"] and r["playoff_wins"] == 0),
+            ("Won a playoff game", lambda r: r["playoff_wins"] >= 1),
+            ("Started the Super Bowl", lambda r: r["super_bowl"])]
+
+
+def nflverse_context(fetcher=None, seasons: range = range(2020, 2026)) -> dict:
+    """QB season play (EPA per play, CPOE) and pedigree (draft pick, birth date) by folded name."""
+    import csv
+    import io
+    from cardtracker.fetcher import Fetcher
+    fetcher = fetcher or Fetcher(min_interval=1.0)
+    stats = {}
+    for s in seasons:
+        for r in csv.DictReader(io.StringIO(fetcher.get(NFLVERSE_STATS.format(season=s)).text)):
+            if r.get("position") != "QB":
+                continue
+            num = lambda k: float(r[k]) if r.get(k) not in (None, "", "NA") else 0.0
+            plays = num("attempts") + num("sacks_suffered") + num("carries")
+            if plays >= 100:
+                stats[f"{_fold_name(r['player_display_name'])}|{s}"] = {
+                    "epa_play": round((num("passing_epa") + num("rushing_epa")) / plays, 3),
+                    "cpoe": round(float(r["passing_cpoe"]), 2) if r.get("passing_cpoe") not in (None, "", "NA") else None}
+    people = {}
+    for r in csv.DictReader(io.StringIO(fetcher.get(NFLVERSE_PLAYERS).text)):
+        if r.get("position") == "QB":
+            people.setdefault(_fold_name(r["display_name"]), {
+                "draft_pick": int(r["draft_pick"]) if r.get("draft_pick") not in (None, "", "NA") else None,
+                "birth_date": (r.get("birth_date") or "")[:10] or None})
+    return {"stats": stats, "people": people}
+
+
+def enrich(rows: list[dict], ctx: dict) -> None:
+    for r in rows:
+        k = _fold_name(r["qb"])
+        cur, prev = ctx["stats"].get(f"{k}|{r['season']}"), ctx["stats"].get(f"{k}|{r['season'] - 1}")
+        r["epa_play"] = cur["epa_play"] if cur else None
+        r["cpoe"] = cur["cpoe"] if cur else None
+        r["epa_prev"] = prev["epa_play"] if prev else None
+        p = ctx["people"].get(k, {})
+        r["draft_pick"] = p.get("draft_pick")
+        bd = p.get("birth_date")
+        r["age"] = round((date(r["season"], 9, 1) - date.fromisoformat(bd)).days / 365.25, 1) if bd else None
+
+
+def _month_median(series: list, y: int, m: int) -> float | None:
+    v = [p for d, p in series if d[:7] == f"{y:04d}-{m:02d}"]
+    return st.median(v) if len(v) >= 2 else None
+
+
+def deep(rows: list[dict], hist: dict, g: int, seed: int = 7) -> dict:
+    """Extra findings for grade g. rows: log changes (ex{g}); hist: card id -> grade label -> [(iso date, price)]."""
+    import random
+    key, label = f"ex{g}", f"PSA {g}"
+    R = [r for r in rows if r.get(key) is not None]
+    if len(R) < 15:
+        return {"n": len(R)}
+    med = lambda v: _pct(st.median(v)) if v else None
+
+    # Outcome medians with a 90% range from resampling whole QBs.
+    rnd = random.Random(seed)
+    outcomes = []
+    for name, f in OUTCOMES:
+        sel = [r for r in R if f(r)]
+        by: dict = defaultdict(list)
+        for r in sel:
+            by[r["qb"]].append(r[key])
+        qbs = list(by)
+        boots = sorted(st.median([x for q in (rnd.choice(qbs) for _ in qbs) for x in by[q]]) for _ in range(1000)) if qbs else []
+        outcomes.append({"label": name, "n": len(sel), "qbs": len(qbs), "median": med([r[key] for r in sel]),
+                         "lo": _pct(boots[50]) if boots else None, "hi": _pct(boots[949]) if boots else None,
+                         "beat": round(sum(r[key] > 0 for r in sel) / len(sel), 2) if sel else None})
+
+    # Who gets the credit: QB play vs wins vs fantasy, together; and the 2x2.
+    cols = [("QB play (EPA per play)", lambda r: r.get("epa_play")), ("Win %", lambda r: r["win_pct"]),
+            ("Fantasy points per game", lambda r: r["ppg"])]
+    data = [([f(r) for _, f in cols], r[key]) for r in R]
+    data = [(x, y) for x, y in data if None not in x]
+    credit = {"n": len(data)}
+    if len(data) >= 15:
+        b, r2 = _ols([x for x, _ in data], [y for _, y in data])
+        credit.update({"r2": round(r2, 2), "terms": [{"name": n, "per_sd": round(bi * 100, 1)} for (n, _), bi in zip(cols, b[1:])]})
+        P = [r for r in R if r.get("epa_play") is not None]
+        mw, me = st.median([r["win_pct"] for r in P]), st.median([r["epa_play"] for r in P])
+        credit["grid"] = [{"win": wl, "play": pl, "n": len(v), "median": med(v)} for wl, wf in (("Winning", lambda r: r["win_pct"] >= mw),
+                          ("Losing", lambda r: r["win_pct"] < mw)) for pl, pf in (("Good QB play", lambda r: r["epa_play"] >= me),
+                          ("Poor QB play", lambda r: r["epa_play"] < me)) for v in [[r[key] for r in P if wf(r) and pf(r)]]]
+
+    # Path through the season by outcome, monthly median vs the market, August = 0.
+    def card_path(series, s):
+        a0 = _month_median(series, s, 8)
+        return [math.log(x / a0) if a0 and (x := _month_median(series, s + off, m)) else None for _, m, off in MONTHS]
+    market_path = {}
+    for s in sorted({r["season"] for r in R}):
+        cols_ = list(zip(*[card_path(h.get(label) or [], s) for h in hist.values()]))
+        market_path[s] = [st.median([v for v in c if v is not None]) if sum(v is not None for v in c) >= 15 else None for c in cols_]
+    path = []
+    for name, f in OUTCOMES:
+        pts = [[] for _ in MONTHS]
+        for r in R:
+            if f(r) and r.get("card_id") is not None and market_path.get(r["season"]):
+                for i, (v, mk) in enumerate(zip(card_path(hist.get(str(r["card_id"]), hist.get(r["card_id"], {})).get(label) or [], r["season"]),
+                                                market_path[r["season"]])):
+                    if v is not None and mk is not None:
+                        pts[i].append(v - mk)
+        path.append({"label": name, "points": [med(p) if len(p) >= 3 else None for p in pts], "n": max(len(p) for p in pts)})
+
+    # Hype and pedigree.
+    def grp(kind, name, sel):
+        v = [r[key] for r in sel]
+        return {"kind": kind, "label": name, "n": len(v), "median": med(v), "beat": round(sum(x > 0 for x in v) / len(v), 2) if v else None}
+    start = sorted(r[f"price{g}_start"] for r in R if r.get(f"price{g}_start"))
+    t1, t2 = (start[len(start) // 3], start[2 * len(start) // 3]) if start else (0, 0)
+    yrs = lambda r: r["season"] - r["card_year"] if r.get("card_year") else None
+    hype = [grp("Card age", "Seasons 0–1 after the rookie card", [r for r in R if yrs(r) is not None and yrs(r) <= 1]),
+            grp("Card age", "Seasons 2–3", [r for r in R if yrs(r) is not None and 2 <= yrs(r) <= 3]),
+            grp("Card age", "Seasons 4+", [r for r in R if yrs(r) is not None and yrs(r) >= 4]),
+            grp("QB age", "Under 25", [r for r in R if r.get("age") and r["age"] < 25]),
+            grp("QB age", "25–28", [r for r in R if r.get("age") and 25 <= r["age"] < 29]),
+            grp("QB age", "29+", [r for r in R if r.get("age") and r["age"] >= 29]),
+            grp("August price", "Cheapest third", [r for r in R if r.get(f"price{g}_start") and r[f"price{g}_start"] < t1]),
+            grp("August price", "Middle third", [r for r in R if r.get(f"price{g}_start") and t1 <= r[f"price{g}_start"] < t2]),
+            grp("August price", "Priciest third", [r for r in R if r.get(f"price{g}_start") and r[f"price{g}_start"] >= t2]),
+            grp("Starts", "Missed 5+ starts", [r for r in R if (17 if r["season"] >= 2021 else 16) - r["starts"] >= 5]),
+            grp("Starts", "13+ starts", [r for r in R if (17 if r["season"] >= 2021 else 16) - r["starts"] < 5])]
+
+    # Persistence: this season's move against the next.
+    by_qs = {(r["qb"], r["season"]): r for r in R}
+    pairs = [(r, by_qs[(r["qb"], r["season"] + 1)]) for r in R if (r["qb"], r["season"] + 1) in by_qs]
+    persistence = {"n": len(pairs), "pairs": [{"qb": a["qb"], "season": a["season"], "x": _pct(a[key]), "y": _pct(b[key])} for a, b in pairs]}
+    if len(pairs) >= 10:
+        xs, ys = [a[key] for a, _ in pairs], [b[key] for _, b in pairs]
+        mx, my = st.mean(xs), st.mean(ys)
+        den = math.sqrt(sum((x - mx) ** 2 for x in xs) * sum((y - my) ** 2 for y in ys))
+        persistence.update({"corr": round(sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den, 2) if den else None,
+                            "after_beat": med([y for x, y in zip(xs, ys) if x > 0]), "after_lag": med([y for x, y in zip(xs, ys) if x <= 0])})
+
+    # PSA 10 premium over PSA 9, preseason to March.
+    premium = []
+    for name, f in OUTCOMES:
+        v = [math.log((r["price10_end"] / r["price9_end"]) / (r["price10_start"] / r["price9_start"])) for r in rows
+             if f(r) and all(r.get(k) for k in ("price10_start", "price10_end", "price9_start", "price9_end"))]
+        premium.append({"label": name, "n": len(v), "median": med(v)})
+
+    return {"n": len(R), "qbs": len({r["qb"] for r in R}), "months": [m for m, _, _ in MONTHS], "outcomes": outcomes,
+            "credit": credit, "path": path, "hype": hype, "persistence": persistence, "premium": premium}

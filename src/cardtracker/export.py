@@ -236,7 +236,12 @@ def export_studio(conn: sqlite3.Connection, out: Path, as_of: str | None = None,
     paper = mk.paper_summary(conn, deals, titles)
     files["paper.json"] = paper
     from cardtracker.analytics import qbs
-    files["qb-study.json"] = qbs.build(conn)
+    try:
+        nflverse = qbs.nflverse_context()
+    except Exception as e:                # the study still builds without QB play and pedigree
+        print(f"nflverse QB stats unavailable ({e})")
+        nflverse = None
+    files["qb-study.json"] = qbs.build(conn, nflverse=nflverse)
     files["brief.json"] = mk.brief(ctx, deals, players, realistic, paper, sg.month_effects(conn), today)
     history: dict = defaultdict(lambda: defaultdict(dict))
     for (cid, grade), ser in series.items():

@@ -42,3 +42,22 @@ def test_winner_card_beats_loser_card_and_counts_playoffs():
     assert round(w["ex10"]) == 100 and round(l["ex10"]) == -50        # % vs a flat market
     assert abs(w["exp_win_pct"] - 0.5) < 0.01                          # pick'em spreads
     assert "Winner Guy II" in out["coverage"]["with_prizm"]
+
+
+def test_deep_findings_shapes_and_credit():
+    """20 synthetic QB-seasons where the card follows QB play, not wins: QB play gets the credit."""
+    import math
+    rows, hist = [], {}
+    for i in range(20):
+        epa = -0.2 + i * 0.02
+        win = 0.5 + (0.3 if i % 2 else -0.3)                  # wins unrelated to play
+        rows.append({"qb": f"QB {i % 7}", "season": 2022 + i % 3, "team": "T", "starts": 15, "win_pct": win, "ppg": 15.0 + (i % 5),
+                     "made_playoffs": i % 3 == 0, "playoff_wins": 1 if i % 6 == 0 else 0, "super_bowl": False,
+                     "card_id": i, "card_year": 2020, "age": 24 + i % 8, "epa_play": epa,
+                     "ex10": math.log(1 + epa * 3), "price10_start": 50 + i, "price10_end": 60, "price9_start": 10, "price9_end": 11})
+        hist[str(i)] = {"PSA 10": [(f"{2022 + i % 3}-08-1{d}", 50.0) for d in range(5)]}
+    out = qbs.deep(rows, hist, 10)
+    terms = {t["name"]: t["per_sd"] for t in out["credit"]["terms"]}
+    assert terms["QB play (EPA per play)"] > abs(terms["Win %"])
+    assert [o["label"] for o in out["outcomes"]][0] == "Missed playoffs" and len(out["path"]) == 4
+    assert out["months"][0] == "Aug" and {h["kind"] for h in out["hype"]} >= {"Card age", "QB age", "August price"}
