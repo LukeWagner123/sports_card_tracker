@@ -130,7 +130,7 @@ def load(conn: sqlite3.Connection):
     cards = {r["id"]: dict(r) for r in conn.execute(
         "SELECT c.id, c.player_id, p.name AS player, p.sport, c.year, c.manufacturer, c.set_name, c.card_number, "
         "c.is_rookie FROM cards c JOIN players p ON p.id = c.player_id "
-        "WHERE c.id IN (SELECT card_id FROM card_external_ids WHERE source = ?)", (SOURCE,))}
+        "WHERE c.parallel = 'Base' AND c.id IN (SELECT card_id FROM card_external_ids WHERE source = ?)", (SOURCE,))}
     raw: dict[tuple, list] = defaultdict(list)
     for r in conn.execute("SELECT card_id, grader, grade, snapshot_date, price_usd FROM price_snapshots "
                           "WHERE source = ? AND price_usd > 0 ORDER BY snapshot_date", (SOURCE,)):

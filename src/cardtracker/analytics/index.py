@@ -26,7 +26,7 @@ def player_index(conn: sqlite3.Connection, player_id: int, grader: str, grade: f
 
     Cards with fewer than min_sales in the window are excluded as too illiquid to price.
     """
-    card_ids = [r["id"] for r in conn.execute("SELECT id FROM cards WHERE player_id = ?", (player_id,))]
+    card_ids = [r["id"] for r in conn.execute("SELECT id FROM cards WHERE player_id = ? AND parallel = 'Base'", (player_id,))]
     weighted, total = 0.0, 0
     for card_id in card_ids:
         price, n = card_price(conn, card_id, grader, grade, since, until)

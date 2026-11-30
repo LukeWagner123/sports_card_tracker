@@ -498,7 +498,7 @@ def _split_set(card: dict, sport: str) -> tuple[int, str, str]:
     return year, words[0], " ".join(words[1:])
 
 
-def _upsert_card(conn: sqlite3.Connection, card: dict, sport: str, players: dict[str, int]) -> int:
+def _upsert_card(conn: sqlite3.Connection, card: dict, sport: str, players: dict[str, int], parallel: str = "Base") -> int:
     year, manufacturer, set_name = _split_set(card, sport)
     key = _fold(card["player"])
     if key not in players:
@@ -507,14 +507,14 @@ def _upsert_card(conn: sqlite3.Connection, card: dict, sport: str, players: dict
     pid = players[key]
     number = str(card["number"]).lstrip("#")
     row = conn.execute("SELECT id FROM cards WHERE player_id = ? AND year = ? AND set_name = ? AND card_number = ? "
-                       "AND parallel = 'Base'", (pid, year, set_name, number)).fetchone()
+                       "AND parallel = ?", (pid, year, set_name, number, parallel)).fetchone()
     if row:
         card_id = row["id"]
     else:
         card_id = conn.execute(
             "INSERT INTO cards (player_id, year, manufacturer, set_name, card_number, parallel, is_rookie) "
-            "VALUES (?, ?, ?, ?, ?, 'Base', ?)",
-            (pid, year, manufacturer, set_name, number, int(_is_rookie(card)))).lastrowid
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (pid, year, manufacturer, set_name, number, parallel, int(_is_rookie(card)))).lastrowid
     conn.execute("INSERT OR IGNORE INTO card_external_ids (card_id, source, external_id) VALUES (?, ?, ?)",
                  (card_id, SOURCE, card["card_id"]))
     conn.execute("INSERT OR IGNORE INTO watchlist (card_id, added_at, notes) VALUES (?, ?, 'cardhedge discover')",
@@ -658,11 +658,55 @@ def ensure_cards(conn: sqlite3.Connection, client: CardHedgeClient, wanted=None,
     return added
 
 
+SILVER = {"silver", "silver prizm"}
+
+
+def ensure_silver(conn: sqlite3.Connection, client: CardHedgeClient, recheck_days: int = 30) -> int:
+    """The Silver Prizm of each QB's Prizm rookie: the parallel collectors chase most, and the only
+    Prizm rookie Card Hedge lists for some QBs (Mahomes, Prescott, Watson, ...). One search by card
+    number each; kept as its own card (parallel 'Silver Prizm'), out of pruning and of the base-card
+    analytics."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=recheck_days)).isoformat(timespec="seconds")
+    targets = {(f"{r['year']} Panini Prizm Football", r["name"], r["card_number"]) for r in conn.execute(
+        "SELECT p.name, c.year, c.card_number FROM cards c JOIN players p ON p.id = c.player_id WHERE p.sport = 'football' "
+        "AND c.manufacturer = 'Panini' AND c.set_name = 'Prizm' AND c.parallel = 'Base' AND (p.position = 'QB' AND c.is_rookie = 1 "
+        "OR c.id IN (SELECT card_id FROM watchlist WHERE notes = 'cardhedge must-track'))")}
+    targets |= {(e[1], e[2], e[3]) for e in MUST_TRACK if len(e) > 3}
+    added = 0
+    for set_name, name, number in sorted(targets):
+        key = f"silver|{set_name}|{name}|#{number}"
+        if conn.execute("SELECT 1 FROM raw_records WHERE source = ? AND external_id = ? AND fetched_at >= ?",
+                        (SOURCE, key, cutoff)).fetchone():
+            continue
+        if _stop(client, None):
+            break
+        last = _fold_name(name).split()[-1]
+        results = client.card_search(search=name.split()[-1], number=number, set_name=set_name)
+        found = [c for c in results if c.get("set") == set_name and str(c.get("number", "")).lstrip("#") == number
+                 and last in _fold_name(c.get("player") or "").split() and _fold(c.get("variant") or "") in SILVER]
+        ids = []
+        if found:
+            players = {}
+            for r in conn.execute("SELECT id, name FROM players WHERE sport = 'football'"):
+                players.setdefault(_fold(r["name"]), r["id"])
+                players.setdefault(_fold_name(r["name"]), r["id"])
+            card = dict(found[0])
+            if _fold(card["player"]) not in players and _fold_name(name) in players:
+                card["player"] = name
+            card_id = _upsert_card(conn, card, "football", players, parallel="Silver Prizm")
+            conn.execute("UPDATE watchlist SET notes = 'cardhedge must-track' WHERE card_id = ?", (card_id,))
+            ids.append(found[0]["card_id"])
+            added += 1
+        store_raw(conn, SOURCE, key, {"ids": ids} if ids else {"ids": [], "sample": _sample(results, 25)})
+        conn.commit()
+    return added
+
+
 def misses(conn: sqlite3.Connection) -> list[str]:
     """One line per search that matched nothing (must-track cards, discovered sets), with what
     Card Hedge returned, for the run log: card names only, no prices."""
     out = []
-    for r in conn.execute("SELECT external_id, payload FROM raw_records WHERE source = ? AND (external_id LIKE 'ensure%' "
+    for r in conn.execute("SELECT external_id, payload FROM raw_records WHERE source = ? AND (external_id LIKE 'ensure%' OR external_id LIKE 'silver|%' "
                           "OR external_id LIKE 'discover|%') AND payload LIKE '%\"sample\"%' ORDER BY id", (SOURCE,)):
         sample = json.loads(r["payload"]).get("sample") or []
         seen = "; ".join(f"{c.get('set')} | {c.get('player')} #{c.get('number')} | {c.get('variant')} | {c.get('subset')}"
@@ -716,6 +760,7 @@ def daily(conn: sqlite3.Connection, client: CardHedgeClient, budget: int = DAILY
         report["pruned"] = prune_discovered(conn)
         # Only with the default sets: a caller that passes its own specs chose its own universe.
         report["must_track"] = ensure_cards(conn, client) if specs is None else 0
+        report["silver"] = ensure_silver(conn, client) if specs is None else 0
         report["player_sales"] = fetch_player_sales(conn, client, today=today)
         for label in grades or DEFAULT_GRADES:
             res = fetch_price_history(conn, client, [label], today=today, max_calls=None, refresh_days=refresh_days)

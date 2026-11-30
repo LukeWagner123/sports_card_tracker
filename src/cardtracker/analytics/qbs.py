@@ -142,7 +142,7 @@ def build(conn: sqlite3.Connection, seasons: range = range(2021, 2026)) -> dict:
         return st.median(v) if len(v) >= 3 else None
 
     football = [r[0] for r in conn.execute(
-        "SELECT c.id FROM cards c JOIN players p ON p.id = c.player_id WHERE p.sport = 'football'")]
+        "SELECT c.id FROM cards c JOIN players p ON p.id = c.player_id WHERE p.sport = 'football' AND c.parallel = 'Base'")]
     market: dict = {}
     for s in seasons:
         w = _windows(s)
@@ -195,6 +195,16 @@ def build(conn: sqlite3.Connection, seasons: range = range(2021, 2026)) -> dict:
                 row[f"ex{grade}"] = ex
                 row[f"reg{grade}"] = reg
                 row[f"post{grade}"] = ex - reg if ex is not None and reg is not None else None
+        # The Silver Prizm of the same rookie card: a second, pricier standard, and the only Prizm
+        # rookie Card Hedge lists for some QBs. Against the same base-card market.
+        silver = conn.execute("SELECT id FROM cards WHERE player_id = ? AND set_name = 'Prizm' AND parallel = 'Silver Prizm' "
+                              "ORDER BY year LIMIT 1", (pid,)).fetchone() if pid else None
+        if silver:
+            w = _windows(s)
+            for grade in (10, 9):
+                a, e = window(silver["id"], grade, *w["start"]), window(silver["id"], grade, *w["end"])
+                full_m = market[(s, grade)][0]
+                row[f"exs{grade}"] = math.log(e / a) - full_m if a and e and full_m is not None else None
         rows.append(row)
 
     by = {(r["qb"], r["season"]): r for r in rows}
@@ -206,6 +216,7 @@ def build(conn: sqlite3.Connection, seasons: range = range(2021, 2026)) -> dict:
     return {"as_of": date.today().isoformat(), "seasons": [seasons.start, seasons.stop - 1], "coverage": coverage,
             "market": {f"{s}": {f"psa{g}": _pct(market[(s, g)][0]) for g in (10, 9)} for s in seasons},
             "findings": {f"psa{g}": findings(rows, g) for g in (10, 9)},
+            "silver": {f"psa{g}": silver_compare(rows, g) for g in (10, 9)},
             "rows": [{k: (_pct(v) if k[:2] in ("ex", "re", "po") and k not in ("exp_win_pct",) and isinstance(v, float) else v)
                       for k, v in r.items()} for r in rows]}
 
@@ -275,3 +286,20 @@ def findings(rows: list[dict], g: int) -> dict:
     return {"n": len(R), "qbs": len({r["qb"] for r in R}), "overall": group("All QB-seasons", R),
             "outcomes": outcomes, "timing": timing, "surprise": surprise, "august": august,
             "august_rule": august_rule, "by_season": by_season}
+
+
+def silver_compare(rows: list[dict], g: int) -> dict:
+    """Silver Prizm vs the base card in the same QB-seasons, and outcome groups on Silver alone."""
+    both = [r for r in rows if r.get(f"ex{g}") is not None and r.get(f"exs{g}") is not None]
+    only = [r for r in rows if r.get(f"exs{g}") is not None]
+    out = {"n": len(only), "qbs": len({r["qb"] for r in only}), "paired": len(both)}
+    if both:
+        out["base_median"] = _pct(st.median([r[f"ex{g}"] for r in both]))
+        out["silver_median"] = _pct(st.median([r[f"exs{g}"] for r in both]))
+    groups = []
+    for label, f in (("Missed playoffs", lambda r: not r["made_playoffs"]), ("Made playoffs", lambda r: r["made_playoffs"])):
+        v = [r[f"exs{g}"] for r in only if f(r)]
+        if v:
+            groups.append({"label": label, "n": len(v), "median": _pct(st.median(v)), "beat": round(sum(x > 0 for x in v) / len(v), 2)})
+    out["groups"] = groups
+    return out

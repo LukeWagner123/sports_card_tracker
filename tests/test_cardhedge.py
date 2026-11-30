@@ -439,3 +439,21 @@ def test_ensure_by_number_matches_a_name_with_an_initial(conn):
             return [card]
 
     assert ch.ensure_cards(conn, C(), [("football", set_name, "Joshua Dobbs", "247")]) == 1
+
+
+def test_ensure_silver_adds_the_silver_prizm_as_its_own_card(conn):
+    set_name = "2017 Panini Prizm Football"
+    silver = dict(set_card("PMS", "Patrick Mahomes II", set_name, "269", 0, variant="Silver"), subset="Base Set")
+    green = dict(silver, card_id="PMG", variant="Green")
+
+    class C(SetClient):
+        def card_search(self, search=None, number=None, set_name=None, page_size=100):
+            self.calls += 1
+            return [green, silver] if number == "269" else []
+
+    added = ch.ensure_silver(conn, C())
+    assert added >= 1
+    row = conn.execute("SELECT c.parallel, c.card_number FROM cards c JOIN card_external_ids x ON x.card_id = c.id "
+                       "WHERE x.external_id = 'PMS'").fetchone()
+    assert tuple(row) == ("Silver Prizm", "269")
+    assert conn.execute("SELECT COUNT(*) FROM card_external_ids WHERE external_id = 'PMG'").fetchone()[0] == 0
